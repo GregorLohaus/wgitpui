@@ -229,6 +229,8 @@ struct Toast {
 struct Job {
     label: String,
     rx: mpsc::Receiver<Result<String, String>>,
+    /// What to do next if it succeeds (e.g. rebase onto what a fetch brought in).
+    then: Option<Act>,
 }
 
 /// A worktree being added (checked out) or removed (its folder deleted, build output and all)
@@ -1313,7 +1315,7 @@ impl GitApp {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let _ = tx.send(git::run(&root, &args, None));
         });
-        self.job = Some(Job { label: label.to_string(), rx });
+        self.job = Some(Job { label: label.to_string(), rx, then: None });
     }
 
     fn discard_file(&self, path: &str) -> Result<Undo, String> {
@@ -1358,6 +1360,19 @@ impl GitApp {
             Act::PullFrom { remote, branch, mode } => {
                 if !self.local_names.contains(&self.head_name) {
                     self.toast_err("Detached HEAD — check out a branch to pull into");
+                    return;
+                }
+                if mode == "cherry" || mode == "remerge" {
+                    // Fetch, then cherry-pick rebase / remerge onto what came in.
+                    let onto = if remote == "." { branch.clone() } else { format!("{remote}/{branch}") };
+                    let then = if mode == "remerge" { Act::RemergeOnto(onto) } else { Act::CherryRebaseOnto { branch: None, onto } };
+                    if remote == "." {
+                        return self.act(then);
+                    }
+                    self.spawn(&format!("Fetching {remote}"), own(&["fetch", &remote, &branch]));
+                    if let Some(j) = &mut self.job {
+                        j.then = Some(then);
+                    }
                     return;
                 }
                 let how: &[&str] = match mode {
@@ -1497,9 +1512,20 @@ impl GitApp {
             Act::DropCommit => self.keyboard_rebase(RebaseOp::Drop),
             Act::OpContinue => {
                 if let Some(op) = self.op {
-                    let r = repo.op_continue(op);
                     let ok = format!("{} continued", op.name());
-                    self.after_op(r, &ok, op.name(), None);
+                    if op == OpKind::CherryRebase {
+                        // Finishing it is the step that rewrites the branch: that's what undo reverses.
+                        let r = repo.cherry_rebase_continue();
+                        let undo = r.as_ref().ok().map(cherry_rebase_undo);
+                        self.after_op(r.map(|_| String::new()), &ok, op.name(), undo);
+                    } else if op == OpKind::Remerge {
+                        let r = repo.remerge_continue();
+                        let undo = r.as_ref().ok().map(remerge_undo);
+                        self.after_op(r.map(|_| String::new()), &ok, op.name(), undo);
+                    } else {
+                        let r = repo.op_continue(op);
+                        self.after_op(r, &ok, op.name(), None);
+                    }
                 }
             }
             Act::OpAbort => {
@@ -1511,6 +1537,16 @@ impl GitApp {
             }
             Act::PullRebase => self.spawn("Pulling", own(&["pull", "--rebase", "--autostash"])),
             Act::PullMerge => self.spawn("Pulling", own(&["pull", "--no-rebase", "--no-edit"])),
+            Act::PullUpstream(mode) => {
+                let head = self.head_name.clone();
+                match repo.upstream_config(&head) {
+                    Some((remote, merge)) => {
+                        let branch = merge.strip_prefix("refs/heads/").unwrap_or(&merge).to_string();
+                        self.act(Act::PullFrom { remote, branch, mode });
+                    }
+                    None => self.toast_err(format!("{head} has no upstream to pull from (set one first)")),
+                }
+            }
             Act::MergeInto { src, dst } => {
                 let prev = self.head_name.clone();
                 if let Some(d) = &dst {
@@ -1538,6 +1574,22 @@ impl GitApp {
                 let undo = old.map(|to| Undo::BranchMove { branch: branch.clone(), to, back_to: back, label: format!("rebase {target} onto {onto}") });
                 let r = repo.git(&args);
                 self.after_op(r, &format!("Rebased {target} onto {onto}"), "Rebase", undo);
+            }
+            Act::RemergeOnto(onto) => {
+                let r = repo.remerge(&onto);
+                let undo = r.as_ref().ok().map(remerge_undo);
+                let head = self.head_name.clone();
+                self.after_op(r.map(|_| String::new()), &format!("Remerged {head} onto {onto}"), "Remerge", undo);
+            }
+            Act::CherryRebaseOnto { branch, onto } => {
+                let target = branch.unwrap_or_else(|| self.head_name.clone());
+                if !self.local_names.contains(&target) {
+                    self.toast_err("Detached HEAD — check out a branch to rebase");
+                    return;
+                }
+                let r = repo.cherry_rebase(&target, &onto);
+                let undo = r.as_ref().ok().map(cherry_rebase_undo);
+                self.after_op(r.map(|_| String::new()), &format!("Rebased {target} onto {onto}"), "Cherry-pick rebase", undo);
             }
             Act::FastForward { src, dst } => {
                 let (r, undo) = match &dst {
@@ -1862,7 +1914,7 @@ impl GitApp {
                     std::thread::spawn(move || {
                         let _ = tx.send(crate::cli::install_command());
                     });
-                    self.job = Some(Job { label: "Installing command".into(), rx });
+                    self.job = Some(Job { label: "Installing command".into(), rx, then: None });
                 }
             }
             Act::PushMenu => self.open_push_menu(self.remote_btns[0]),
@@ -2360,15 +2412,20 @@ impl GitApp {
                     .find_map(|(ing, ed)| l.strip_prefix(ing).map(|rest| format!("{ed}{rest}")))
                     .unwrap_or_else(|| "Done".to_string());
                 let reports = l.starts_with("Installing");
+                let then = job.then.clone();
                 self.job = None;
-                match r {
+                let ok = match r {
                     // Jobs that aren't git commands report their own outcome.
-                    Ok(msg) if reports => self.toast_ok(msg),
-                    r => {
-                        self.result(r, &done);
+                    Ok(msg) if reports => {
+                        self.toast_ok(msg);
+                        true
                     }
-                }
+                    r => self.result(r, &done),
+                };
                 self.reload_all(false);
+                if let Some(a) = then.filter(|_| ok) {
+                    self.act(a);
+                }
             }
             Err(mpsc::TryRecvError::Empty) => ui.wake_in(Duration::from_millis(100)),
             Err(mpsc::TryRecvError::Disconnected) => self.job = None,
@@ -2555,6 +2612,7 @@ impl GitApp {
         let cont = match self.op {
             Some(OpKind::Merge) => "Commit merge",
             Some(OpKind::Rebase) => "Continue rebase",
+            Some(OpKind::Remerge) => "Continue remerge",
             _ => "Continue",
         };
         let cw = ui.p.measure(UI, 12.5, cont) + 28.0;
@@ -4485,7 +4543,7 @@ impl GitApp {
                 ("Pull (fast-forward only)", "git pull --ff-only".into(), Act::Pull),
                 ("Push current branch", "git push".into(), Act::Push),
                 ("Push to…", "pick a remote".into(), Act::PushMenu),
-                ("Pull from…", "pick a remote · rebase / merge when diverged".into(), Act::PullMenu),
+                ("Pull from…", "pick a remote · rebase / remerge / merge when diverged".into(), Act::PullMenu),
                 ("Fetch from…", "pick a remote".into(), Act::FetchMenu),
                 ("Stage all changes", "git add -A".into(), Act::StageAll),
                 ("Unstage all changes", "git restore --staged".into(), Act::UnstageAll),
@@ -4549,6 +4607,8 @@ impl GitApp {
                 actions.push(("Install 'wgitpui' command", "open repos from the terminal".into(), Act::InstallCli));
             }
             actions.push(("Pull with rebase", "git pull --rebase --autostash".into(), Act::PullRebase));
+            actions.push(("Pull with cherry-pick rebase", "fetch upstream · replay own commits only, not merged-in ones".into(), Act::PullUpstream("cherry")));
+            actions.push(("Pull with remerge", "fetch upstream · reset to it, then redo your merges · keeps merge history".into(), Act::PullUpstream("remerge")));
             actions.push(("Pull with merge", "git pull --no-rebase".into(), Act::PullMerge));
             if let Some(i) = self.sel_row().filter(|&i| Some(i) != self.head_row) {
                 let h = self.commits[i].hash.clone();
@@ -4558,6 +4618,7 @@ impl GitApp {
                     ("Revert selected commit", "new commit undoing it".into(), Act::Revert(h.clone())),
                     ("Merge selected commit", format!("into {head} · merge commit"), Act::MergeInto { src: h.clone(), dst: None }),
                     ("Rebase onto selected commit", format!("moves {head}"), Act::RebaseOnto { branch: None, onto: h.clone() }),
+                    ("Cherry-pick rebase onto selected commit", format!("rebuilds {head} from its own commits · undoable"), Act::CherryRebaseOnto { branch: None, onto: h.clone() }),
                     ("Reset to selected commit (soft)", "keep changes staged".into(), Act::Reset(h.clone(), "soft")),
                     ("Reset to selected commit (mixed)", "keep changes unstaged".into(), Act::Reset(h.clone(), "mixed")),
                     ("Reset to selected commit (hard)", "discard changes · undoable".into(), Act::Reset(h.clone(), "hard")),
@@ -4606,10 +4667,18 @@ impl GitApp {
                 push(
                     format!("Pull {name}/{rbranch} into {head}"),
                     "fast-forward only".into(),
-                    Act::PullFrom { remote: name.clone(), branch: rbranch, mode: "ff" },
+                    Act::PullFrom { remote: name.clone(), branch: rbranch.clone(), mode: "ff" },
                     "action",
                     "",
                     24,
+                );
+                push(
+                    format!("Pull {name}/{rbranch} into {head} with remerge"),
+                    "reset to it, then redo your merges".into(),
+                    Act::PullFrom { remote: name.clone(), branch: rbranch, mode: "remerge" },
+                    "action",
+                    "",
+                    22,
                 );
                 push(format!("Fetch {name}"), short_url(&url), Act::FetchFrom(name), "action", "", 24);
             }
@@ -4634,6 +4703,14 @@ impl GitApp {
                     Act::RebaseOnto { branch: None, onto: rf.name.clone() },
                     "rebase",
                     "",
+                    0,
+                );
+                push(
+                    format!("Cherry-pick rebase {} onto {}", self.head_name, rf.name),
+                    "own commits only · skips merged-in ones".into(),
+                    Act::CherryRebaseOnto { branch: None, onto: rf.name.clone() },
+                    "rebase",
+                    "cherry pick",
                     0,
                 );
             }
@@ -5070,7 +5147,7 @@ impl GitApp {
     }
 
     /// Remote picker for Pull: each remote that has this branch, with how far behind / ahead it
-    /// is (as of the last fetch). Diverged remotes also offer rebase and merge.
+    /// is (as of the last fetch). Diverged remotes also offer rebase, remerge and merge.
     fn open_pull_menu(&mut self, at: (f32, f32)) {
         let (remotes, upstream) = self.remotes_upstream_first();
         if remotes.is_empty() {
@@ -5115,6 +5192,12 @@ impl GitApp {
                 let mut it = item(format!("Rebase onto {r}/{b}"), Act::PullFrom { remote: r.clone(), branch: b.clone(), mode: "rebase" });
                 it.detail = format!("replays your {a} commit{} on top", if *a == 1 { "" } else { "s" });
                 items.push(it);
+                let mut it = item(format!("Cherry-pick rebase onto {r}/{b}"), Act::PullFrom { remote: r.clone(), branch: b.clone(), mode: "cherry" });
+                it.detail = format!("replays only {branch}'s own commits, not merged-in ones");
+                items.push(it);
+                let mut it = item(format!("Remerge onto {r}/{b}"), Act::PullFrom { remote: r.clone(), branch: b.clone(), mode: "remerge" });
+                it.detail = "resets to it, then redoes your merges · keeps merge history".into();
+                items.push(it);
                 let mut it = item(format!("Merge {r}/{b}"), Act::PullFrom { remote: r.clone(), branch: b.clone(), mode: "merge" });
                 it.detail = "creates a merge commit".into();
                 items.push(it);
@@ -5125,7 +5208,7 @@ impl GitApp {
         } else if !any {
             Some((format!("No remote has {branch} yet — fetch, or push it first"), theme::DIM))
         } else if let Some((r, b, _)) = &diverged {
-            Some((format!("{branch} and {r}/{b} have diverged — rebase or merge instead of fast-forward"), theme::ORANGE))
+            Some((format!("{branch} and {r}/{b} have diverged — rebase, remerge or merge instead of fast-forward"), theme::ORANGE))
         } else {
             Some(("Fast-forward only · counts are as of the last fetch".to_string(), theme::DIM))
         };
@@ -5194,6 +5277,7 @@ impl GitApp {
             items.extend(self.merge_items((&hash, "this commit", &hash), (None, &head, &head_hash)));
             items.extend([
                 item(format!("Rebase {head} onto this"), Act::RebaseOnto { branch: None, onto: hash.clone() }),
+                item(format!("Cherry-pick rebase {head} onto this"), Act::CherryRebaseOnto { branch: None, onto: hash.clone() }),
                 item(format!("Cherry-pick onto {head}"), Act::CherryPick(hash.clone())),
             ]);
         }
@@ -5248,6 +5332,7 @@ impl GitApp {
             let head_hash = self.head_row.map_or_else(|| "HEAD".to_string(), |i| self.commits[i].hash.clone());
             items.extend(self.merge_items((&rf.name, &rf.name, &rf.target), (None, &head, &head_hash)));
             items.push(item(format!("Rebase {head} onto {}", rf.name), Act::RebaseOnto { branch: None, onto: rf.name.clone() }));
+            items.push(item(format!("Cherry-pick rebase {head} onto {}", rf.name), Act::CherryRebaseOnto { branch: None, onto: rf.name.clone() }));
             items.push(item(format!("Compare {head} ↔ {}", rf.name), Act::CompareRef(rf.target.clone(), rf.name.clone())));
         }
         items.push(item("Create branch from here…", Act::PromptBranchAt(rf.target.clone())));
@@ -5324,6 +5409,7 @@ impl GitApp {
         }
         if s.kind == RefKind::Local {
             items.push(item(format!("Rebase {src} onto {dst}"), Act::RebaseOnto { branch: opt(&s), onto: dst.to_string() }));
+            items.push(item(format!("Cherry-pick rebase {src} onto {dst}"), Act::CherryRebaseOnto { branch: opt(&s), onto: dst.to_string() }));
         }
         items.push(sep());
         items.push(item(format!("Compare {dst} ↔ {src}"), Act::CompareRef(s.target.clone(), s.name.clone())));
@@ -5480,7 +5566,8 @@ impl GitApp {
                     let theirs_rev = match self.op {
                         Some(OpKind::Merge) => Some("MERGE_HEAD"),
                         Some(OpKind::Rebase) => Some("REBASE_HEAD"),
-                        Some(OpKind::CherryPick) => Some("CHERRY_PICK_HEAD"),
+                        Some(OpKind::CherryPick | OpKind::CherryRebase) => Some("CHERRY_PICK_HEAD"),
+                        Some(OpKind::Remerge) => Some(if repo.rev_parse("MERGE_HEAD").is_some() { "MERGE_HEAD" } else { "CHERRY_PICK_HEAD" }),
                         Some(OpKind::Revert) => Some("REVERT_HEAD^"),
                         None => None,
                     };
@@ -5523,6 +5610,12 @@ impl GitApp {
         match self.op {
             Some(OpKind::Rebase) => ("Upstream · what you're rebasing onto".into(), format!("Your commit · {theirs}")),
             Some(OpKind::CherryPick) => (format!("Current · {}", self.head_name), format!("Cherry-picked · {theirs}")),
+            Some(OpKind::CherryRebase) => ("Rebuilt so far · what you're rebasing onto".into(), format!("Your commit · {theirs}")),
+            Some(OpKind::Remerge) => {
+                let merging = self.repo.as_ref().is_some_and(|r| r.rev_parse("MERGE_HEAD").is_some());
+                let theirs = if merging { format!("Merging in again · {theirs}") } else { format!("Your commit · {theirs}") };
+                (format!("Remerged {} so far", self.head_name), theirs)
+            }
             Some(OpKind::Revert) => (format!("Current · {}", self.head_name), format!("Revert · {theirs}")),
             _ => (format!("Yours · {}", self.head_name), format!("Incoming · {theirs}")),
         }
@@ -5773,6 +5866,23 @@ fn open_external(path: &std::path::Path) {
         ("xdg-open", vec![path.as_os_str()])
     };
     let _ = std::process::Command::new(cmd).args(args).spawn();
+}
+
+/// Undoing a remerge puts the branch back on its old commits.
+fn remerge_undo(st: &git::Remerge) -> Undo {
+    Undo::BranchMove { branch: Some(st.branch.clone()), to: st.old.clone(), back_to: None, label: format!("remerge {} onto {}", st.branch, st.onto) }
+}
+
+/// Undoing a cherry-pick rebase puts the branch back on its old commits (and switches back to
+/// what was checked out before, if that was another branch).
+fn cherry_rebase_undo(st: &git::CherryRebase) -> Undo {
+    let back_to = (st.prev != st.branch && !st.prev.chars().all(|c| c.is_ascii_hexdigit())).then(|| st.prev.clone());
+    Undo::BranchMove {
+        branch: Some(st.branch.clone()),
+        to: st.old.clone(),
+        back_to,
+        label: format!("cherry-pick rebase {} onto {}", st.branch, st.onto),
+    }
 }
 
 #[cfg(test)]
@@ -6314,12 +6424,59 @@ mod tests {
         h.app.reload_all(false);
         h.app.open_pull_menu((900.0, 60.0));
         h.frame();
-        assert_eq!(h.menu_labels(), vec!["origin/main  (upstream)", "Rebase onto origin/main", "Merge origin/main"]);
+        assert_eq!(
+            h.menu_labels(),
+            vec![
+                "origin/main  (upstream)",
+                "Rebase onto origin/main",
+                "Cherry-pick rebase onto origin/main",
+                "Remerge onto origin/main",
+                "Merge origin/main"
+            ]
+        );
         h.click_menu_item("Rebase onto");
         h.wait_job();
         let repo = h.app.repo.as_ref().unwrap();
         assert_eq!(repo.last_message(), "mine");
         assert!(repo.is_ancestor("origin/main", "HEAD"));
+
+        // Diverged again: the cherry-pick rebase fetches, then rebuilds main on what came in,
+        // keeping its upstream; undo puts the old commits back.
+        std::fs::write(dir.join("mine2"), "m").unwrap();
+        git::run(&dir, &["add", "."], None).unwrap();
+        git::run(&dir, &["commit", "-qm", "mine 2"], None).unwrap();
+        let before = h.app.repo.as_ref().unwrap().rev_parse("HEAD").unwrap();
+        std::fs::write(other.join("theirs3"), "t").unwrap();
+        for args in [&["pull", "-q", "--no-rebase"][..], &["add", "."], &["-c", "user.name=O", "-c", "user.email=o@example.com", "commit", "-qm", "theirs 3"], &["push", "-q"]] {
+            git::run(&other, args, None).unwrap();
+        }
+        h.app.act(Act::PullFrom { remote: "origin".into(), branch: "main".into(), mode: "cherry" });
+        h.wait_job();
+        let repo = h.app.repo.as_ref().unwrap();
+        assert_eq!(repo.last_message(), "mine 2");
+        assert!(repo.is_ancestor("origin/main", "HEAD"));
+        assert_eq!(repo.head_name(), "main");
+        assert_eq!(repo.upstream().as_deref(), Some("origin/main"));
+        h.app.act(Act::Undo);
+        assert_eq!(h.app.repo.as_ref().unwrap().rev_parse("HEAD").unwrap(), before);
+
+        // Remerge: a local merge survives the pull as a merge, made again on top of what came in.
+        git::run(&dir, &["switch", "-q", "-c", "topic"], None).unwrap();
+        std::fs::write(dir.join("topic"), "t").unwrap();
+        git::run(&dir, &["add", "."], None).unwrap();
+        git::run(&dir, &["commit", "-qm", "topic"], None).unwrap();
+        git::run(&dir, &["switch", "-q", "main"], None).unwrap();
+        git::run(&dir, &["merge", "-q", "--no-ff", "-m", "Merge topic", "topic"], None).unwrap();
+        let before = h.app.repo.as_ref().unwrap().rev_parse("HEAD").unwrap();
+        h.app.reload_all(false);
+        h.app.act(Act::PullUpstream("remerge"));
+        h.wait_job();
+        let repo = h.app.repo.as_ref().unwrap();
+        assert_eq!(repo.last_message(), "Merge topic");
+        assert_eq!(repo.rev_parse("HEAD^2"), repo.rev_parse("topic"));
+        assert!(repo.is_ancestor("origin/main", "HEAD"));
+        h.app.act(Act::Undo);
+        assert_eq!(h.app.repo.as_ref().unwrap().rev_parse("HEAD").unwrap(), before);
         for d in [&dir, &up, &other] {
             let _ = std::fs::remove_dir_all(d);
         }

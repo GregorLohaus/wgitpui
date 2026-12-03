@@ -228,7 +228,7 @@ impl GitApp {
                 _ => false,
             },
             (Pane::Branches, Cmd::Delete) => matches!(self.side_cursor, Some(SideKey::Worktree(_))) || self.cursor_ref().is_some_and(|r| !r.is_head),
-            (Pane::Branches, Cmd::Merge | Cmd::Rebase) => self.cursor_ref().is_some_and(|r| !r.is_head),
+            (Pane::Branches, Cmd::Merge | Cmd::Rebase | Cmd::CherryRebase) => self.cursor_ref().is_some_and(|r| !r.is_head),
             (Pane::Branches, Cmd::FastForward | Cmd::Upstream | Cmd::Rename) => self.cursor_ref().is_some_and(|r| r.kind == RefKind::Local),
             (Pane::Branches, Cmd::NewBranch | Cmd::NewTag | Cmd::ResetMenu | Cmd::CopyMenu) => self.cursor_ref().is_some(),
             (_, Cmd::StashList) => !self.stashes.is_empty(),
@@ -517,6 +517,10 @@ impl GitApp {
             Cmd::Rebase => match self.cursor_ref() {
                 Some(r) if !r.is_head => self.act(Act::RebaseOnto { branch: None, onto: r.name }),
                 _ => self.toast_err(format!("Pick the branch to rebase {} onto", self.head_name)),
+            },
+            Cmd::CherryRebase => match self.cursor_ref() {
+                Some(r) if !r.is_head => self.act(Act::CherryRebaseOnto { branch: None, onto: r.name }),
+                _ => self.toast_err(format!("Pick the branch to cherry-pick rebase {} onto", self.head_name)),
             },
             Cmd::FastForward => self.fast_forward_key(),
             Cmd::Upstream => match self.cursor_ref() {

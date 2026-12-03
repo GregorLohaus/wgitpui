@@ -1,7 +1,7 @@
 //! Git access through the `git` CLI. Porcelain output formats are stable and scriptable,
 //! and this keeps libgit2/gix (and their dependency trees) out of the build.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::mpsc;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,10 @@ pub enum OpKind {
     Merge,
     CherryPick,
     Revert,
+    /// A cherry-pick rebase (see `Repo::cherry_rebase`), paused.
+    CherryRebase,
+    /// A remerge (see `Repo::remerge`), paused.
+    Remerge,
 }
 
 impl OpKind {
@@ -70,7 +74,105 @@ impl OpKind {
             OpKind::Merge => "Merge",
             OpKind::CherryPick => "Cherry-pick",
             OpKind::Revert => "Revert",
+            OpKind::CherryRebase => "Cherry-pick rebase",
+            OpKind::Remerge => "Remerge",
         }
+    }
+}
+
+/// A cherry-pick rebase under way: `branch`'s own commits are being cherry-picked onto `temp`,
+/// which then takes its name. Kept in the git dir while git is stopped on a conflict, so it can
+/// be finished or rolled back later (even after a restart).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CherryRebase {
+    pub branch: String,
+    pub temp: String,
+    /// What the branch is being rebased onto, as the user named it.
+    pub onto: String,
+    /// The branch's tip before.
+    pub old: String,
+    /// What was checked out before: a branch name, or a hash when detached.
+    pub prev: String,
+    /// The branch's `branch.<name>.remote` / `.merge`, put back after the rename.
+    pub upstream: Option<(String, String)>,
+}
+
+const CHERRY_REBASE_STATE: &str = "wgitpui-cherry-rebase";
+
+/// One thing a remerge does again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemergeStep {
+    /// Merge this merge commit's other parents in again.
+    Merge(String),
+    /// Cherry-pick this commit.
+    Pick(String),
+}
+
+/// A remerge under way: `branch` was reset to `onto` and its merges and commits since are being
+/// made again, `steps[next]` being the current one. Kept in the git dir while git is stopped on
+/// a conflict.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remerge {
+    pub branch: String,
+    /// What the branch was reset to, as the user named it.
+    pub onto: String,
+    /// The branch's tip before.
+    pub old: String,
+    pub steps: Vec<RemergeStep>,
+    pub next: usize,
+}
+
+const REMERGE_STATE: &str = "wgitpui-remerge";
+
+impl Remerge {
+    fn to_text(&self) -> String {
+        let mut s = format!("branch\t{}\nonto\t{}\nold\t{}\nnext\t{}\n", self.branch, self.onto, self.old, self.next);
+        for step in &self.steps {
+            s += &match step {
+                RemergeStep::Merge(h) => format!("merge\t{h}\n"),
+                RemergeStep::Pick(h) => format!("pick\t{h}\n"),
+            };
+        }
+        s
+    }
+
+    fn parse(text: &str) -> Option<Remerge> {
+        let mut st = Remerge { branch: String::new(), onto: String::new(), old: String::new(), steps: vec![], next: 0 };
+        for (k, v) in text.lines().filter_map(|l| l.split_once('\t')) {
+            match k {
+                "branch" => st.branch = v.into(),
+                "onto" => st.onto = v.into(),
+                "old" => st.old = v.into(),
+                "next" => st.next = v.parse().ok()?,
+                "merge" => st.steps.push(RemergeStep::Merge(v.into())),
+                "pick" => st.steps.push(RemergeStep::Pick(v.into())),
+                _ => {}
+            }
+        }
+        (!st.branch.is_empty() && !st.old.is_empty()).then_some(st)
+    }
+}
+
+impl CherryRebase {
+    fn to_text(&self) -> String {
+        let mut s = format!("branch\t{}\ntemp\t{}\nonto\t{}\nold\t{}\nprev\t{}\n", self.branch, self.temp, self.onto, self.old, self.prev);
+        if let Some((r, m)) = &self.upstream {
+            s += &format!("remote\t{r}\nmerge\t{m}\n");
+        }
+        s
+    }
+
+    fn parse(text: &str) -> Option<CherryRebase> {
+        let kv: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('\t')).collect();
+        let get = |k: &str| kv.get(k).map(|v| v.to_string());
+        Some(CherryRebase {
+            branch: get("branch")?,
+            temp: get("temp")?,
+            onto: get("onto").unwrap_or_default(),
+            old: get("old")?,
+            prev: get("prev")?,
+            upstream: get("remote").zip(get("merge")),
+        })
     }
 }
 
@@ -766,8 +868,12 @@ impl Repo {
     pub fn op_in_progress(&self) -> Option<OpKind> {
         if self.rebase_in_progress() {
             Some(OpKind::Rebase)
+        } else if self.git_path(REMERGE_STATE).exists() {
+            Some(OpKind::Remerge)
         } else if self.git_path("MERGE_HEAD").exists() {
             Some(OpKind::Merge)
+        } else if self.cherry_rebase_state().is_some_and(|st| self.rev_parse(&format!("refs/heads/{}", st.temp)).is_some()) {
+            Some(OpKind::CherryRebase)
         } else if self.git_path("CHERRY_PICK_HEAD").exists() {
             Some(OpKind::CherryPick)
         } else if self.git_path("REVERT_HEAD").exists() {
@@ -784,6 +890,8 @@ impl Repo {
             OpKind::Merge => self.git_env(&["commit", "--no-edit"], &env),
             OpKind::CherryPick => self.git_env(&["cherry-pick", "--continue"], &env),
             OpKind::Revert => self.git_env(&["revert", "--continue"], &env),
+            OpKind::CherryRebase => self.cherry_rebase_continue().map(|_| String::new()),
+            OpKind::Remerge => self.remerge_continue().map(|_| String::new()),
         }
     }
 
@@ -793,6 +901,8 @@ impl Repo {
             OpKind::Merge => self.git(&["merge", "--abort"]),
             OpKind::CherryPick => self.git(&["cherry-pick", "--abort"]),
             OpKind::Revert => self.git(&["revert", "--abort"]),
+            OpKind::CherryRebase => self.cherry_rebase_abort(),
+            OpKind::Remerge => self.remerge_abort(),
         }
     }
 
@@ -945,6 +1055,318 @@ impl Repo {
         r
     }
 
+
+    // ---- cherry-pick rebase ------------------------------------------------------------------
+
+    /// The commits a cherry-pick rebase of `branch` onto `onto` replays, oldest first: the
+    /// branch's own commits since it left `onto`. Only its first-parent line counts, so commits
+    /// that came in through a merge stay out, as do merge commits themselves and commits whose
+    /// change `onto` already has.
+    pub fn cherry_rebase_commits(&self, branch: &str, onto: &str) -> Result<Vec<String>, String> {
+        let own = self.git(&["rev-list", "--first-parent", "--no-merges", "--reverse", &format!("{onto}..{branch}")])?;
+        let cherry = self.git(&["cherry", onto, branch]).unwrap_or_default();
+        let applied: HashSet<&str> = cherry.lines().filter_map(|l| l.strip_prefix("- ")).map(str::trim).collect();
+        Ok(own.lines().map(str::trim).filter(|h| !h.is_empty() && !applied.contains(h)).map(String::from).collect())
+    }
+
+    /// The cherry-pick rebase git is stopped in, if any.
+    pub fn cherry_rebase_state(&self) -> Option<CherryRebase> {
+        CherryRebase::parse(&std::fs::read_to_string(self.git_path(CHERRY_REBASE_STATE)).ok()?)
+    }
+
+    fn clear_cherry_rebase_state(&self) {
+        let _ = std::fs::remove_file(self.git_path(CHERRY_REBASE_STATE));
+    }
+
+    /// A cherry-pick (sequence) is stopped part way.
+    fn cherry_pick_running(&self) -> bool {
+        self.git_path("CHERRY_PICK_HEAD").exists() || self.git_path("sequencer").join("todo").exists()
+    }
+
+    /// Rebuilds `branch` on `onto` from its own commits (`cherry_rebase_commits`), something
+    /// `git rebase` can't be told to do: creates a temporary branch at `onto`, cherry-picks the
+    /// commits onto it in the order they were made, deletes the old branch and gives the new one
+    /// its name (and upstream). Leaves `branch` checked out, like `git rebase`.
+    ///
+    /// Stopping on a conflict returns Err and keeps the state for `cherry_rebase_continue` /
+    /// `cherry_rebase_abort` (`op_in_progress` reports `OpKind::CherryRebase`). Any other
+    /// failure puts everything back as it was.
+    pub fn cherry_rebase(&self, branch: &str, onto: &str) -> Result<CherryRebase, String> {
+        if let Some(op) = self.op_in_progress() {
+            return Err(format!("A {} is in progress — continue or abort it first", op.name().to_lowercase()));
+        }
+        let old = self.rev_parse(&format!("refs/heads/{branch}")).ok_or_else(|| format!("{branch} isn't a local branch"))?;
+        let onto_hash = self.rev_parse(&format!("{onto}^{{commit}}")).ok_or_else(|| format!("Can't find {onto}"))?;
+        if !self.git(&["status", "--porcelain", "--untracked-files=no"])?.trim().is_empty() {
+            return Err("Commit or stash your changes first — a cherry-pick rebase needs a clean working copy".into());
+        }
+        if let Some(w) = self.worktrees().into_iter().find(|w| w.branch.as_deref() == Some(branch) && !same_path(&w.path, &self.root)) {
+            return Err(format!("{branch} is checked out in {} — switch it away there first", w.path.display()));
+        }
+        let commits = self.cherry_rebase_commits(&old, &onto_hash)?;
+        let prev = match self.git(&["symbolic-ref", "--short", "-q", "HEAD"]).map(|s| s.trim().to_string()) {
+            Ok(b) if !b.is_empty() => b,
+            _ => self.rev_parse("HEAD").unwrap_or_default(),
+        };
+        let mut temp = format!("{branch}-cherry-rebase");
+        let mut n = 1;
+        while self.rev_parse(&format!("refs/heads/{temp}")).is_some() {
+            n += 1;
+            temp = format!("{branch}-cherry-rebase-{n}");
+        }
+        let st = CherryRebase { branch: branch.into(), temp, onto: onto.into(), old, prev, upstream: self.upstream_config(branch) };
+        std::fs::write(self.git_path(CHERRY_REBASE_STATE), st.to_text()).map_err(|e| e.to_string())?;
+        if let Err(e) = self.git(&["switch", "-q", "--no-track", "-c", &st.temp, &onto_hash]) {
+            self.clear_cherry_rebase_state();
+            return Err(e);
+        }
+        if !commits.is_empty() {
+            // Commits that turn out to change nothing on top of `onto` are dropped, like rebase
+            // does (kept instead on git before 2.45, which can't drop them).
+            if let Err(e) = self.cherry_pick_all(&commits) {
+                if self.cherry_pick_running() {
+                    return Err(e);
+                }
+                let _ = self.cherry_rebase_rollback(&st);
+                return Err(e);
+            }
+        }
+        self.cherry_rebase_finish(&st)?;
+        Ok(st)
+    }
+
+    /// Continues a cherry-pick rebase stopped on a conflict (once it's resolved and staged), and
+    /// finishes it if that was the last one.
+    pub fn cherry_rebase_continue(&self) -> Result<CherryRebase, String> {
+        let st = self.cherry_rebase_state().ok_or("No cherry-pick rebase in progress")?;
+        if self.cherry_pick_running() {
+            self.cherry_pick_continue()?;
+            if self.cherry_pick_running() {
+                return Err("Cherry-pick rebase stopped on conflicts".into());
+            }
+        }
+        self.cherry_rebase_finish(&st)?;
+        Ok(st)
+    }
+
+    /// Abandons a cherry-pick rebase: back to what was checked out, the branch untouched.
+    pub fn cherry_rebase_abort(&self) -> Result<String, String> {
+        let st = self.cherry_rebase_state().ok_or("No cherry-pick rebase in progress")?;
+        if self.cherry_pick_running() {
+            self.git(&["cherry-pick", "--abort"])?;
+        }
+        self.cherry_rebase_rollback(&st)
+    }
+
+    fn cherry_rebase_rollback(&self, st: &CherryRebase) -> Result<String, String> {
+        if self.rev_parse(&format!("refs/heads/{}", st.prev)).is_some() {
+            self.git(&["switch", "-q", "--discard-changes", &st.prev])?;
+        } else {
+            self.git(&["switch", "-q", "--discard-changes", "--detach", &st.prev])?;
+        }
+        let r = self.git(&["branch", "-D", &st.temp]);
+        self.clear_cherry_rebase_state();
+        r
+    }
+
+    /// The last step: delete the old branch, give the new one its name and upstream.
+    fn cherry_rebase_finish(&self, st: &CherryRebase) -> Result<(), String> {
+        if self.rev_parse(&format!("refs/heads/{}", st.temp)).is_none() {
+            self.clear_cherry_rebase_state();
+            return Err(format!("The cherry-pick rebase's branch {} is gone — {} was left as it was", st.temp, st.branch));
+        }
+        if self.rev_parse(&format!("refs/heads/{}", st.branch)).is_some() {
+            self.git(&["branch", "-D", &st.branch])?;
+        }
+        self.git(&["branch", "-m", &st.temp, &st.branch])?;
+        self.clear_cherry_rebase_state();
+        if let Some((remote, merge)) = &st.upstream {
+            self.git(&["config", &format!("branch.{}.remote", st.branch), remote])?;
+            self.git(&["config", &format!("branch.{}.merge", st.branch), merge])?;
+        }
+        Ok(())
+    }
+
+    /// Cherry-picks `commits` in order, keeping their authors. Commits that turn out to change
+    /// nothing are dropped, as rebase does (kept instead on git before 2.45, which can't drop them).
+    fn cherry_pick_all(&self, commits: &[String]) -> Result<String, String> {
+        let mut args = vec!["cherry-pick", "--allow-empty"];
+        args.push(if self.git_at_least(2, 45) { "--empty=drop" } else { "--keep-redundant-commits" });
+        args.extend(commits.iter().map(String::as_str));
+        self.git_env(&args, &[("GIT_EDITOR", "true")])
+    }
+
+    /// `cherry-pick --continue`; a resolution that leaves nothing to commit drops that commit,
+    /// as rebase would.
+    fn cherry_pick_continue(&self) -> Result<String, String> {
+        let env = [("GIT_EDITOR", "true")];
+        let mut r = self.git_env(&["cherry-pick", "--continue"], &env);
+        while let Err(e) = &r {
+            if !(e.contains("now empty") || e.contains("nothing to commit")) || !self.cherry_pick_running() {
+                break;
+            }
+            r = self.git_env(&["cherry-pick", "--skip"], &env);
+        }
+        r
+    }
+
+    // ---- remerge ----------------------------------------------------------------------------
+
+    /// What a remerge of `branch` onto `onto` does again, oldest first: walking the branch's own
+    /// (first-parent) line since it left `onto`, each merge is made again and each plain commit
+    /// cherry-picked (unless `onto` already has its change).
+    pub fn remerge_steps(&self, branch: &str, onto: &str) -> Result<Vec<RemergeStep>, String> {
+        let out = self.git(&["rev-list", "--first-parent", "--reverse", "--parents", &format!("{onto}..{branch}")])?;
+        let cherry = self.git(&["cherry", onto, branch]).unwrap_or_default();
+        let applied: HashSet<&str> = cherry.lines().filter_map(|l| l.strip_prefix("- ")).map(str::trim).collect();
+        let mut steps = Vec::new();
+        for line in out.lines() {
+            let mut f = line.split_whitespace();
+            let Some(hash) = f.next() else { continue };
+            if f.count() > 1 {
+                steps.push(RemergeStep::Merge(hash.to_string()));
+            } else if !applied.contains(hash) {
+                steps.push(RemergeStep::Pick(hash.to_string()));
+            }
+        }
+        Ok(steps)
+    }
+
+    /// The remerge git is stopped in, if any.
+    pub fn remerge_state(&self) -> Option<Remerge> {
+        Remerge::parse(&std::fs::read_to_string(self.git_path(REMERGE_STATE)).ok()?)
+    }
+
+    fn save_remerge_state(&self, st: &Remerge) -> Result<(), String> {
+        std::fs::write(self.git_path(REMERGE_STATE), st.to_text()).map_err(|e| e.to_string())
+    }
+
+    fn clear_remerge_state(&self) {
+        let _ = std::fs::remove_file(self.git_path(REMERGE_STATE));
+    }
+
+    /// Pulls without losing merge history, something git can't do on its own: resets the current
+    /// branch to `onto` (what was just fetched), then makes each of the branch's merges since
+    /// they split again — same branches merged in, same message and author — with its own plain
+    /// commits cherry-picked in between, in the order they happened. (`pull --rebase` flattens
+    /// the merges away; `--rebase=merges` replays the merged-in commits instead of merging.)
+    ///
+    /// Stopping on a conflict returns Err and keeps the state for `remerge_continue` /
+    /// `remerge_abort` (`op_in_progress` reports `OpKind::Remerge`). Any other failure puts the
+    /// branch back where it was.
+    pub fn remerge(&self, onto: &str) -> Result<Remerge, String> {
+        if let Some(op) = self.op_in_progress() {
+            return Err(format!("A {} is in progress — continue or abort it first", op.name().to_lowercase()));
+        }
+        let branch = self.git(&["symbolic-ref", "--short", "-q", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
+        if branch.is_empty() {
+            return Err("Detached HEAD — check out a branch to pull into".into());
+        }
+        let onto_hash = self.rev_parse(&format!("{onto}^{{commit}}")).ok_or_else(|| format!("Can't find {onto}"))?;
+        if !self.git(&["status", "--porcelain", "--untracked-files=no"])?.trim().is_empty() {
+            return Err("Commit or stash your changes first — a remerge needs a clean working copy".into());
+        }
+        let old = self.rev_parse("HEAD").ok_or("No commits yet")?;
+        let steps = self.remerge_steps(&old, &onto_hash)?;
+        let mut st = Remerge { branch, onto: onto.into(), old, steps, next: 0 };
+        self.save_remerge_state(&st)?;
+        if let Err(e) = self.git(&["reset", "-q", "--keep", &onto_hash]) {
+            self.clear_remerge_state();
+            return Err(e);
+        }
+        self.remerge_run(&mut st)?;
+        Ok(st)
+    }
+
+    /// Carries out the steps from `st.next` on.
+    fn remerge_run(&self, st: &mut Remerge) -> Result<(), String> {
+        while st.next < st.steps.len() {
+            self.save_remerge_state(st)?;
+            let r = match &st.steps[st.next] {
+                RemergeStep::Pick(h) => self.cherry_pick_all(std::slice::from_ref(h)),
+                RemergeStep::Merge(h) => self.remerge_one(h),
+            };
+            if let Err(e) = r {
+                if self.git_path("MERGE_HEAD").exists() || self.cherry_pick_running() {
+                    return Err(e);
+                }
+                let _ = self.git(&["reset", "-q", "--keep", &st.old]);
+                self.clear_remerge_state();
+                return Err(e);
+            }
+            st.next += 1;
+        }
+        self.clear_remerge_state();
+        Ok(())
+    }
+
+    /// The original author of a commit, as environment for the commit that redoes it.
+    fn author_env(&self, hash: &str) -> Vec<(String, String)> {
+        let out = self.git(&["log", "-1", "--format=%an%x00%ae%x00%aI", hash]).unwrap_or_default();
+        let f: Vec<&str> = out.trim_end_matches('\n').split('\0').collect();
+        if f.len() < 3 {
+            return vec![];
+        }
+        ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"].iter().zip(f).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Makes merge `hash` again on top of HEAD: its other parents merged in, with its message and
+    /// author. Nothing to do when HEAD already has them.
+    fn remerge_one(&self, hash: &str) -> Result<String, String> {
+        let parents = self.git(&["rev-list", "--parents", "-n", "1", hash])?;
+        let others: Vec<&str> = parents.split_whitespace().skip(2).filter(|p| !self.is_ancestor(p, "HEAD")).collect();
+        if others.is_empty() {
+            return Ok(String::new());
+        }
+        let msg = self.git(&["log", "-1", "--format=%B", hash])?;
+        let mut args = vec!["merge", "--no-ff", "--no-edit", "-m", msg.trim_end()];
+        args.extend(others);
+        let author = self.author_env(hash);
+        let mut env: Vec<(&str, &str)> = author.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        env.push(("GIT_EDITOR", "true"));
+        self.git_env(&args, &env)
+    }
+
+    /// Continues a remerge stopped on a conflict (once it's resolved and staged): commits that
+    /// step, then carries on with the rest.
+    pub fn remerge_continue(&self) -> Result<Remerge, String> {
+        let mut st = self.remerge_state().ok_or("No remerge in progress")?;
+        if self.git_path("MERGE_HEAD").exists() {
+            let author = match st.steps.get(st.next) {
+                Some(RemergeStep::Merge(h)) => self.author_env(h),
+                _ => vec![],
+            };
+            let mut env: Vec<(&str, &str)> = author.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            env.push(("GIT_EDITOR", "true"));
+            // Strip git's "# Conflicts:" notes: the message stays the original merge's.
+            self.git_env(&["commit", "--no-edit", "--cleanup=strip"], &env)?;
+        } else if self.cherry_pick_running() {
+            self.cherry_pick_continue()?;
+        }
+        st.next += 1;
+        self.remerge_run(&mut st)?;
+        Ok(st)
+    }
+
+    /// Abandons a remerge: the branch back on its old commits.
+    pub fn remerge_abort(&self) -> Result<String, String> {
+        let st = self.remerge_state().ok_or("No remerge in progress")?;
+        if self.git_path("MERGE_HEAD").exists() {
+            self.git(&["merge", "--abort"])?;
+        } else if self.cherry_pick_running() {
+            self.git(&["cherry-pick", "--abort"])?;
+        }
+        let r = if self.head_name() == st.branch { self.git(&["reset", "-q", "--keep", &st.old]) } else { Ok(String::new()) };
+        self.clear_remerge_state();
+        r
+    }
+
+    /// Whether the installed git is at least `major.minor`.
+    fn git_at_least(&self, major: u32, minor: u32) -> bool {
+        let v = self.git(&["version"]).unwrap_or_default();
+        let mut nums = v.split_whitespace().nth(2).unwrap_or("").split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+        (nums.next().unwrap_or(0), nums.next().unwrap_or(0)) >= (major, minor)
+    }
 
     pub fn last_message(&self) -> String {
         self.git(&["log", "-1", "--format=%B"]).map(|s| s.trim_end().to_string()).unwrap_or_default()
@@ -1375,6 +1797,154 @@ mod tests {
     /// Indices of the hunk lines equal to one of `want` (e.g. "+y").
     fn pick(fd: &FileDiff, want: &[&str]) -> Vec<usize> {
         fd.hunks[0].lines.iter().enumerate().filter(|(_, l)| want.contains(&l.as_str())).map(|(i, _)| i).collect()
+    }
+
+    fn commit_file(repo: &Repo, file: &str, text: &str, msg: &str) {
+        std::fs::write(repo.root.join(file), text).unwrap();
+        repo.git(&["add", "."]).unwrap();
+        repo.git(&["commit", "-qm", msg]).unwrap();
+    }
+
+    fn subjects(repo: &Repo, range: &str) -> Vec<String> {
+        repo.git(&["log", "--reverse", "--format=%s", range]).unwrap().lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn cherry_rebase_replays_only_the_branchs_own_commits() {
+        let repo = temp_repo("cherry-rebase");
+        let main = repo.head_name();
+        repo.git(&["switch", "-q", "-c", "side"]).unwrap();
+        commit_file(&repo, "s", "s", "side 1");
+        repo.git(&["switch", "-q", "-c", "feature", &main]).unwrap();
+        repo.git(&["config", "branch.feature.remote", "origin"]).unwrap();
+        repo.git(&["config", "branch.feature.merge", "refs/heads/feature"]).unwrap();
+        commit_file(&repo, "f1", "1", "feature 1");
+        repo.git(&["merge", "-q", "--no-ff", "--no-edit", "side"]).unwrap();
+        commit_file(&repo, "f2", "2", "feature 2");
+        // A commit main already has (same change) is skipped.
+        commit_file(&repo, "dup", "d", "feature dup");
+        let old = repo.rev_parse("HEAD").unwrap();
+        repo.git(&["switch", "-q", &main]).unwrap();
+        commit_file(&repo, "dup", "d", "main dup");
+        commit_file(&repo, "m", "m", "main 1");
+        repo.git(&["switch", "-q", "feature"]).unwrap();
+
+        assert_eq!(repo.cherry_rebase_commits("feature", &main).unwrap().len(), 2);
+        let st = repo.cherry_rebase("feature", &main).unwrap();
+        assert_eq!(st.old, old);
+        assert_eq!(subjects(&repo, &format!("{main}..feature")), vec!["feature 1", "feature 2"]);
+        assert_eq!(repo.git(&["rev-parse", "feature~2"]).unwrap(), repo.git(&["rev-parse", &main]).unwrap());
+        assert_eq!(repo.head_name(), "feature");
+        assert_eq!(repo.upstream_config("feature"), Some(("origin".into(), "refs/heads/feature".into())));
+        assert!(repo.rev_parse("refs/heads/feature-cherry-rebase").is_none());
+        assert!(repo.rev_parse("refs/heads/side").is_some() && !repo.is_ancestor("side", "feature"));
+        assert_eq!(repo.op_in_progress(), None);
+        let _ = std::fs::remove_dir_all(&repo.root);
+    }
+
+    #[test]
+    fn cherry_rebase_pauses_on_conflicts_then_continues_or_aborts() {
+        let repo = temp_repo("cherry-rebase-conflict");
+        let main = repo.head_name();
+        repo.git(&["switch", "-q", "-c", "feature"]).unwrap();
+        commit_file(&repo, "f.txt", "a\nB\nc\nd\n", "feature edit");
+        commit_file(&repo, "g", "g", "feature 2");
+        let old = repo.rev_parse("HEAD").unwrap();
+        repo.git(&["switch", "-q", &main]).unwrap();
+        commit_file(&repo, "f.txt", "a\nX\nc\nd\n", "main edit");
+        let main_tip = repo.rev_parse("HEAD").unwrap();
+
+        // Abort: everything as it was, the temporary branch gone. Started from main, it rebuilds
+        // feature without checking it out first.
+        assert!(repo.cherry_rebase("feature", &main).is_err());
+        assert_eq!(repo.op_in_progress(), Some(OpKind::CherryRebase));
+        repo.op_abort(OpKind::CherryRebase).unwrap();
+        assert_eq!(repo.op_in_progress(), None);
+        assert_eq!(repo.head_name(), main);
+        assert_eq!(repo.rev_parse("feature").unwrap(), old);
+        assert!(repo.rev_parse("refs/heads/feature-cherry-rebase").is_none());
+
+        // Continue: resolve, stage, carry on with the rest, then finish.
+        assert!(repo.cherry_rebase("feature", &main).is_err());
+        std::fs::write(repo.root.join("f.txt"), "a\nXB\nc\nd\n").unwrap();
+        repo.stage(&["f.txt"]).unwrap();
+        let st = repo.cherry_rebase_continue().unwrap();
+        assert_eq!((st.old.as_str(), st.prev.as_str()), (old.as_str(), main.as_str()));
+        assert_eq!(repo.op_in_progress(), None);
+        assert_eq!(repo.head_name(), "feature");
+        assert_eq!(subjects(&repo, &format!("{main_tip}..feature")), vec!["feature edit", "feature 2"]);
+
+        // A dirty working copy is refused up front.
+        std::fs::write(repo.root.join("f.txt"), "dirty").unwrap();
+        assert!(repo.cherry_rebase("feature", &main).unwrap_err().contains("clean"));
+        let _ = std::fs::remove_dir_all(&repo.root);
+    }
+
+    fn first_parent_subjects(repo: &Repo, range: &str) -> Vec<String> {
+        repo.git(&["log", "--first-parent", "--reverse", "--format=%s", range]).unwrap().lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn remerge_makes_the_merges_again_on_the_new_upstream() {
+        let repo = temp_repo("remerge");
+        let main = repo.head_name();
+        let base = repo.rev_parse("HEAD").unwrap();
+        repo.git(&["switch", "-q", "-c", "feature"]).unwrap();
+        commit_file(&repo, "feat", "f", "feature 1");
+        // "up" stands in for origin/main: someone else's commit, and an earlier pull merged in.
+        repo.git(&["switch", "-q", "-c", "up", &base]).unwrap();
+        commit_file(&repo, "u1", "1", "up 1");
+        repo.git(&["switch", "-q", &main]).unwrap();
+        commit_file(&repo, "l1", "1", "local 1");
+        repo.git(&["merge", "-q", "--no-ff", "-m", "Merge up", "up"]).unwrap();
+        repo.git(&["-c", "user.name=Merger", "-c", "user.email=m@example.com", "merge", "-q", "--no-ff", "-m", "Merge feature", "feature"]).unwrap();
+        commit_file(&repo, "l2", "2", "local 2");
+        let old = repo.rev_parse("HEAD").unwrap();
+        repo.git(&["switch", "-q", "up"]).unwrap();
+        commit_file(&repo, "u2", "2", "up 2");
+        repo.git(&["switch", "-q", &main]).unwrap();
+
+        let st = repo.remerge("up").unwrap();
+        assert_eq!(st.old, old);
+        assert_eq!(repo.head_name(), main);
+        assert_eq!(repo.op_in_progress(), None);
+        // The merge of up is already in what we reset to; the feature merge is made again.
+        assert_eq!(first_parent_subjects(&repo, "up..HEAD"), vec!["local 1", "Merge feature", "local 2"]);
+        assert_eq!(repo.rev_parse("HEAD~1^2"), repo.rev_parse("feature"));
+        assert_eq!(repo.git(&["log", "-1", "--format=%an", "HEAD~1"]).unwrap().trim(), "Merger");
+        assert!(repo.is_ancestor("up", "HEAD"));
+        let _ = std::fs::remove_dir_all(&repo.root);
+    }
+
+    #[test]
+    fn remerge_pauses_on_conflicts_then_continues_or_aborts() {
+        let repo = temp_repo("remerge-conflict");
+        let main = repo.head_name();
+        let base = repo.rev_parse("HEAD").unwrap();
+        repo.git(&["switch", "-q", "-c", "feature"]).unwrap();
+        commit_file(&repo, "f.txt", "a\nF\nc\nd\n", "feature edit");
+        repo.git(&["switch", "-q", "-c", "up", &base]).unwrap();
+        commit_file(&repo, "f.txt", "a\nU\nc\nd\n", "up edit");
+        repo.git(&["switch", "-q", &main]).unwrap();
+        repo.git(&["merge", "-q", "--no-ff", "-m", "Merge feature", "feature"]).unwrap();
+        commit_file(&repo, "l", "l", "local after");
+        let old = repo.rev_parse("HEAD").unwrap();
+
+        assert!(repo.remerge("up").is_err());
+        assert_eq!(repo.op_in_progress(), Some(OpKind::Remerge));
+        repo.op_abort(OpKind::Remerge).unwrap();
+        assert_eq!(repo.op_in_progress(), None);
+        assert_eq!(repo.rev_parse("HEAD").unwrap(), old);
+
+        assert!(repo.remerge("up").is_err());
+        std::fs::write(repo.root.join("f.txt"), "a\nUF\nc\nd\n").unwrap();
+        repo.stage(&["f.txt"]).unwrap();
+        repo.op_continue(OpKind::Remerge).unwrap();
+        assert_eq!(repo.op_in_progress(), None);
+        assert_eq!(first_parent_subjects(&repo, "up..HEAD"), vec!["Merge feature", "local after"]);
+        assert_eq!(repo.git(&["log", "-1", "--format=%B", "HEAD~1"]).unwrap().trim(), "Merge feature");
+        assert_eq!(repo.rev_parse("HEAD~1^2"), repo.rev_parse("feature"));
+        let _ = std::fs::remove_dir_all(&repo.root);
     }
 
     #[test]

@@ -41,6 +41,14 @@ pub enum Act {
     MergeInto { src: String, dst: Option<String> },
     /// Rebase `branch` (None = current HEAD) onto `onto`.
     RebaseOnto { branch: Option<String>, onto: String },
+    /// Rebuild `branch` (None = current HEAD) on `onto` by cherry-picking its own commits (not
+    /// the ones merged in) onto a new branch that then takes its name. See `Repo::cherry_rebase`.
+    CherryRebaseOnto { branch: Option<String>, onto: String },
+    /// Pull the current branch's upstream: a `PullFrom` mode ("cherry", "remerge").
+    PullUpstream(&'static str),
+    /// Reset the current branch to `onto`, then make its merges (and commits) since again.
+    /// See `Repo::remerge`.
+    RemergeOnto(String),
     /// Fast-forward `dst` (None = current) to `src`.
     FastForward { src: String, dst: Option<String> },
     CherryPick(String),
@@ -129,7 +137,8 @@ pub enum Act {
     PullMenu,
     /// `git fetch --prune <remote>`.
     FetchFrom(String),
-    /// Pull `branch` from `remote` into the current branch: "ff" | "rebase" | "merge".
+    /// Pull `branch` from `remote` into the current branch: "ff" | "rebase" | "merge" | "cherry"
+    /// (fetch, then cherry-pick rebase onto it) | "remerge" (fetch, then remerge onto it).
     PullFrom { remote: String, branch: String, mode: &'static str },
     /// Ask for a branch name or path, then create a worktree from this starting point.
     NewWorktree(WtFrom),
