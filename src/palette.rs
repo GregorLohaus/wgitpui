@@ -96,6 +96,8 @@ pub enum Act {
     DiscardFile(String),
     /// The same for several (a folder's).
     DiscardFiles(Vec<String>),
+    /// Add an ignore pattern to .gitignore, or with `exclude` to .git/info/exclude.
+    Ignore { pattern: String, exclude: bool },
     /// `git switch -`.
     CheckoutPrev,
     /// Show / hide the key bar along the bottom.

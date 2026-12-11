@@ -1028,15 +1028,16 @@ impl GitApp {
     fn draw_wip_tree(&mut self, ui: &mut Ui, r: Rect, staged: bool) -> Option<Click> {
         let cursor = self.tree_cursor_in(if staged { TreeId::Staged } else { TreeId::Unstaged });
         let selected = self.wip_file.as_ref().filter(|(_, s)| *s == staged).map(|(p, _)| p.clone());
-        let buttons: &[(&'static str, bool)] = if staged { &[("Unstage", false)] } else { &[("Discard", true), ("Stage", false)] };
+        let buttons: &[(&'static str, bool)] = if staged { &[("Unstage", false)] } else { &[("Ignore", false), ("Discard", true), ("Stage", false)] };
         let empty = if staged { "Nothing staged" } else { "No unstaged changes" };
         let look = Look { selected: selected.as_deref(), cursor: cursor.as_deref(), buttons, empty };
         if staged { self.staged_tree.draw(ui, r, &look) } else { self.unstaged_tree.draw(ui, r, &look) }
     }
 
     /// A click in the working copy's lists: a file shows (a double click stages or unstages
-    /// it), a folder opens or closes, a row's button acts on its files (a folder's: all).
-    fn wip_tree_click(&mut self, c: Click, staged: bool) {
+    /// it), a folder opens or closes, a row's button acts on its files (a folder's: all);
+    /// Ignore asks where to, in a menu at the mouse.
+    fn wip_tree_click(&mut self, c: Click, staged: bool, mouse: (f32, f32)) {
         let id = if staged { TreeId::Staged } else { TreeId::Unstaged };
         match c {
             Click::File(p, true) => self.stage_paths(&[p], !staged),
@@ -1045,10 +1046,44 @@ impl GitApp {
                 self.show_wip_file(p, staged);
             }
             Click::Dir(d) => self.tree_cursor = Some((id, d)),
-            Click::Button("Stage", paths) => self.stage_paths(&paths, true),
-            Click::Button("Unstage", paths) => self.stage_paths(&paths, false),
-            Click::Button(_, paths) => self.discard_files(&paths),
+            Click::Button("Stage", _, paths) => self.stage_paths(&paths, true),
+            Click::Button("Unstage", _, paths) => self.stage_paths(&paths, false),
+            Click::Button("Ignore", row, paths) => {
+                let (title, note, items) = self.ignore_menu(&row, &paths);
+                self.menu = Some(Menu::new(mouse, title, note, items));
+            }
+            Click::Button(_, _, paths) => self.discard_files(&paths),
         }
+    }
+
+    /// The choices for ignoring a row of the unstaged list (a folder: all of it): the shared
+    /// .gitignore, or this clone's .git/info/exclude.
+    fn ignore_menu(&self, row: &str, files: &[String]) -> (String, Option<(String, Color)>, Vec<MenuItem>) {
+        let pattern = git::ignore_pattern(row);
+        let mut shared = item("Add to .gitignore", Act::Ignore { pattern: pattern.clone(), exclude: false });
+        shared.detail = "shared · committed".into();
+        shared.keys = &["i"];
+        let mut local = item("Add to .git/info/exclude", Act::Ignore { pattern: pattern.clone(), exclude: true });
+        local.detail = "this clone only".into();
+        local.keys = &["e"];
+        let tracked = files.iter().filter(|f| self.changes.iter().any(|c| &c.path == *f && !c.untracked())).count();
+        let note = match tracked {
+            0 => None,
+            n => Some((
+                format!("{n} tracked file{} stay{} tracked — ignoring only hides untracked ones", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }),
+                theme::YELLOW,
+            )),
+        };
+        (format!("Ignore {pattern}"), note, vec![shared, local])
+    }
+
+    fn ignore(&mut self, pattern: &str, exclude: bool) {
+        let Some(repo) = &self.repo else { return };
+        match repo.ignore(pattern, exclude) {
+            Ok(file) => self.toast_ok(format!("Added {pattern} to {file}")),
+            Err(e) => self.toast_err(e),
+        }
+        self.reload_status();
     }
 
     /// Stages (or unstages) these files.
@@ -1791,6 +1826,7 @@ impl GitApp {
             }
             Act::DiscardFile(path) => self.discard_files(&[path]),
             Act::DiscardFiles(paths) => self.discard_files(&paths),
+            Act::Ignore { pattern, exclude } => self.ignore(&pattern, exclude),
             Act::StashMenu => {
                 let items = self.stash_menu_items();
                 self.kb_menu("Stash".into(), None, items);
@@ -3816,7 +3852,7 @@ impl GitApp {
 
         for (click, staged) in [(c1, false), (c2, true)] {
             if let Some(c) = click {
-                self.wip_tree_click(c, staged);
+                self.wip_tree_click(c, staged, ui.input.mouse);
             }
         }
     }
@@ -7047,6 +7083,39 @@ mod tests {
         assert_eq!(rows(&h.app.changes_tree), ["docs/", "docs/x.md", "src/"]);
         h.keys("<enter>");
         assert_eq!(rows(&h.app.changes_tree).len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignore_from_the_unstaged_list() {
+        let dir = temp_repo("ignore");
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        for f in ["build/a.o", "build/b.o", "x.log"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        std::fs::write(dir.join("one"), "changed").unwrap();
+        let mut h = Harness::new(&dir);
+        let rows = |h: &Harness| h.app.unstaged_tree.rows().iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+        assert_eq!(rows(&h), ["build/", "build/a.o", "build/b.o", "one", "x.log"]);
+        // i on a folder, then e: the folder goes into this clone's exclude file.
+        h.app.tree_cursor = Some((TreeId::Unstaged, "build/".into()));
+        h.keys("i");
+        assert_eq!(h.menu_labels(), ["Add to .gitignore", "Add to .git/info/exclude"]);
+        assert!(h.app.menu.as_ref().unwrap().note.is_none(), "nothing tracked in build/");
+        h.keys("e");
+        let exclude = std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap();
+        assert!(exclude.ends_with("/build/\n"), "{exclude}");
+        assert_eq!(rows(&h), ["one", "x.log"]);
+        // i i on a file: into .gitignore, which then shows up as a change of its own.
+        h.app.tree_cursor = Some((TreeId::Unstaged, "x.log".into()));
+        h.keys("i i");
+        assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).unwrap(), "/x.log\n");
+        assert_eq!(rows(&h), [".gitignore", "one"]);
+        // A tracked file stays tracked: the menu says so.
+        h.app.tree_cursor = Some((TreeId::Unstaged, "one".into()));
+        h.keys("i");
+        let note = h.app.menu.as_ref().unwrap().note.clone().unwrap().0;
+        assert!(note.contains("1 tracked file stays tracked"), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

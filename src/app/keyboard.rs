@@ -208,6 +208,7 @@ impl GitApp {
             (Pane::Files, Cmd::ToggleStaged) => wip && self.tree_at().is_some(),
             // Discarding a folder is for the unstaged list's.
             (Pane::Files, Cmd::DiscardMenu) => wip && self.tree_at().is_some_and(|(id, p)| !(p.ends_with('/') && id == TreeId::Staged)),
+            (Pane::Files, Cmd::IgnoreMenu) => wip && self.tree_at().is_some_and(|(id, _)| id == TreeId::Unstaged),
             (Pane::Files, Cmd::ToggleAll | Cmd::Stash | Cmd::StashMenu) => wip && !self.changes.is_empty(),
             (Pane::Files, Cmd::Amend | Cmd::ResetMenu) => wip && !self.changes.is_empty(),
             (Pane::Files, Cmd::OpenFile | Cmd::CopyMenu | Cmd::CopyPath) => self.cursor_file().is_some(),
@@ -312,7 +313,7 @@ impl GitApp {
             return;
         }
         // The files pane also lists a commit's files; these keys only make sense for yours.
-        let wip_only = matches!(cmd, Cmd::ToggleStaged | Cmd::ToggleAll | Cmd::DiscardMenu | Cmd::ResetMenu | Cmd::Amend | Cmd::Stash | Cmd::StashMenu);
+        let wip_only = matches!(cmd, Cmd::ToggleStaged | Cmd::ToggleAll | Cmd::DiscardMenu | Cmd::IgnoreMenu | Cmd::ResetMenu | Cmd::Amend | Cmd::Stash | Cmd::StashMenu);
         if wip_only && self.pane == Pane::Files && !self.showing_wip() {
             self.toast_err("That's for the working copy — 2 goes there");
             return;
@@ -419,6 +420,13 @@ impl GitApp {
                 self.act(if unstaged { Act::StageAll } else { Act::UnstageAll });
             }
             Cmd::DiscardMenu => self.discard_menu(),
+            Cmd::IgnoreMenu => {
+                if let Some((TreeId::Unstaged, path)) = self.tree_at().filter(|_| self.showing_wip()) {
+                    let files = self.unstaged_tree.files_under(&path);
+                    let (title, note, items) = self.ignore_menu(&path, &files);
+                    self.kb_menu(title, note, items);
+                }
+            }
             Cmd::ResetMenu => self.reset_menu(),
             Cmd::Amend => {
                 let head = self.head_row.map(|i| self.commits[i].hash.clone());

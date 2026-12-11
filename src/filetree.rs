@@ -78,9 +78,9 @@ pub enum Click {
     File(String, bool),
     /// A folder opened or closed.
     Dir(String),
-    /// One of the hovered row's buttons: its label, and the files it's for (a folder's: all of
-    /// them).
-    Button(&'static str, Vec<String>),
+    /// One of the hovered row's buttons: its label, the row's path (a folder's ends in '/'),
+    /// and the files it's for (a folder's: all of them).
+    Button(&'static str, String, Vec<String>),
 }
 
 /// How the tree draws this frame.
@@ -310,7 +310,7 @@ impl FileTree {
                 }
             }
             if let Some(label) = pressed_button {
-                click = Some(Click::Button(label, self.files_under(&t.path)));
+                click = Some(Click::Button(label, t.path.clone(), self.files_under(&t.path)));
             } else if hov && ui.input.pressed {
                 click = match t.kind {
                     // The second click of a double click leaves the folder as the first left it.

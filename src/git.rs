@@ -732,6 +732,33 @@ impl Repo {
         if p.is_absolute() { p } else { self.root.join(p) }
     }
 
+    /// Appends a pattern to the repository's top-level .gitignore or, with `exclude`, to
+    /// .git/info/exclude (this clone only). Says which file it went into.
+    pub fn ignore(&self, pattern: &str, exclude: bool) -> Result<String, String> {
+        let (file, name) = match exclude {
+            true => (self.git_path("info/exclude"), ".git/info/exclude"),
+            false => (self.root.join(".gitignore"), ".gitignore"),
+        };
+        let mut text = match std::fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{name}: {e}")),
+        };
+        if text.lines().any(|l| l.trim_end_matches('\r') == pattern) {
+            return Err(format!("{pattern} is already in {name}"));
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(pattern);
+        text.push('\n');
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
+        }
+        std::fs::write(&file, text).map_err(|e| format!("{name}: {e}"))?;
+        Ok(name.to_string())
+    }
+
     pub fn rev_parse(&self, rev: &str) -> Option<String> {
         self.git(&["rev-parse", "--verify", "-q", rev]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
@@ -1479,6 +1506,26 @@ pub fn line_count(path: &Path, budget: &mut u64) -> u32 {
         }
         _ => 0,
     }
+}
+
+/// An ignore-file line matching exactly this repository path (a folder's ends in '/'),
+/// anchored at the top so a same-named file elsewhere isn't caught.
+pub fn ignore_pattern(path: &str) -> String {
+    let mut s = String::from("/");
+    for c in path.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    // Trailing spaces are dropped unless escaped.
+    let kept = s.trim_end_matches(' ').len();
+    if kept < s.len() {
+        let spaces = s.len() - kept;
+        s.truncate(kept);
+        s.push_str(&"\\ ".repeat(spaces));
+    }
+    s
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
@@ -2597,5 +2644,28 @@ mod tests {
         eprintln!("runs={runs} errors={errs} wrong={wrong}");
         let _ = std::fs::remove_dir_all(&repo.root);
         assert_eq!((errs, wrong), (0, 0));
+    }
+
+    #[test]
+    fn ignores_files_and_folders() {
+        assert_eq!(ignore_pattern("a/b*[1].txt"), r"/a/b\*\[1].txt");
+        assert_eq!(ignore_pattern("dir/"), "/dir/");
+        assert_eq!(ignore_pattern("x "), r"/x\ ");
+        let repo = temp_repo("ignore");
+        std::fs::write(repo.root.join("x.log"), "").unwrap();
+        std::fs::create_dir_all(repo.root.join("build/out")).unwrap();
+        std::fs::write(repo.root.join("build/out/a"), "").unwrap();
+        std::fs::write(repo.root.join("weird*.tmp"), "").unwrap();
+        std::fs::write(repo.root.join("weirdo.tmp"), "").unwrap();
+        let untracked = |r: &Repo| r.git(&["ls-files", "--others", "--exclude-standard"]).unwrap();
+        assert_eq!(repo.ignore(&ignore_pattern("x.log"), false).unwrap(), ".gitignore");
+        assert!(repo.ignore(&ignore_pattern("x.log"), false).is_err(), "a second time is refused");
+        repo.ignore(&ignore_pattern("build/"), true).unwrap();
+        repo.ignore(&ignore_pattern("weird*.tmp"), true).unwrap();
+        let left = untracked(&repo);
+        assert!(!left.contains("x.log") && !left.contains("build/") && !left.contains("weird*.tmp"), "{left}");
+        assert!(left.contains("weirdo.tmp") && left.contains(".gitignore"), "{left}");
+        assert!(std::fs::read_to_string(repo.git_path("info/exclude")).unwrap().ends_with("/build/\n/weird\\*.tmp\n"));
+        let _ = std::fs::remove_dir_all(&repo.root);
     }
 }
